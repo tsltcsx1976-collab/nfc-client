@@ -25,26 +25,31 @@ window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 tvStatus = TextView(this).apply { textSize = 18f; setPadding(40, 60, 40, 40) }
 setContentView(tvStatus)
 nfcAdapter = NfcAdapter.getDefaultAdapter(this)
-if (nfcAdapter == null) { tvStatus.text = "当前手机不支持NFC"; return }
+if (nfcAdapter == null) { tvStatus.text = "No NFC"; return }
 connectWebSocket()
-} catch (e: Exception) { tvStatus = TextView(this).apply { text = "启动异常: \${e.message}" }; setContentView(tvStatus) }
+} catch (e: Exception) { tvStatus = TextView(this).apply { text = "Error: " + e.message }; setContentView(tvStatus) }
 }
 private fun connectWebSocket() {
-tvStatus.text = "正在连接: \$serverUrl ..."
+tvStatus.text = "Connecting: " + serverUrl
 val client = OkHttpClient()
 val request = Request.Builder().url(serverUrl).build()
 webSocket = client.newWebSocket(request, object : WebSocketListener() {
 override fun onOpen(ws: WebSocket, response: Response) { ws.send(JSONObject().put("type", "REGISTER_CLIENT").toString()) }
 override fun onMessage(ws: WebSocket, text: String) {
 val json = JSONObject(text)
-when (json.optString("type")) {
-"SESSION_CREATED" -> runOnUiThread { tvStatus.text = "连接成功！\n\n会话码(报给师傅): \${json.optString("code")}\n\n请将IC卡贴在手机背面..." }
-"MASTER_CONNECTED" -> runOnUiThread { tvStatus.append("\n[*] 师傅已连入！") }
-"CMD_READ_SECTOR" -> handleReadSector(ws, json.getInt("sector"), json.getString("key"))
-"CMD_WRITE_BLOCK" -> handleWriteBlock(ws, json.getInt("block"), json.getString("key"), json.getString("data"))
+val t = json.optString("type")
+if (t == "SESSION_CREATED") {
+val c = json.optString("code")
+runOnUiThread { tvStatus.text = "Connected!\n\nCode: " + c + "\n\nPut IC Card on back..." }
+} else if (t == "MASTER_CONNECTED") {
+runOnUiThread { tvStatus.append("\n[*] Master Joined!") }
+} else if (t == "CMD_READ_SECTOR") {
+handleReadSector(ws, json.getInt("sector"), json.getString("key"))
+} else if (t == "CMD_WRITE_BLOCK") {
+handleWriteBlock(ws, json.getInt("block"), json.getString("key"), json.getString("data"))
 }
 }
-override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) { runOnUiThread { tvStatus.text = "连接失败: \${t.message}" } }
+override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) { runOnUiThread { tvStatus.text = "Failed: " + t.message } }
 })
 }
 override fun onResume() {
@@ -60,7 +65,7 @@ super.onNewIntent(intent)
 if (NfcAdapter.ACTION_TAG_DISCOVERED == intent.action || NfcAdapter.ACTION_TECH_DISCOVERED == intent.action) {
 currentTag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
 val uidHex = currentTag?.id?.joinToString("") { "%02X".format(it) } ?: "UNKNOWN"
-tvStatus.append("\n[+] 检测到卡片 UID: \$uidHex")
+tvStatus.append("\n[+] Card UID: " + uidHex)
 webSocket?.send(JSONObject().put("type", "TAG_DETECTED").put("uid", uidHex).toString())
 }
 }
