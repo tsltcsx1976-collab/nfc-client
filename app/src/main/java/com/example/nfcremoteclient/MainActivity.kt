@@ -9,6 +9,7 @@ import android.nfc.tech.MifareClassic
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -16,9 +17,12 @@ import androidx.appcompat.app.AppCompatActivity
 import okhttp3.*
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
     private var nfcAdapter: NfcAdapter? = null
@@ -27,6 +31,33 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var tvLogs: TextView
     private lateinit var logScroll: ScrollView
+    private val nfcExecutor = Executors.newSingleThreadExecutor()
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // 内置常用密钥字典（MIFARE Classic 12位十六进制）
+    private val builtInKeys = listOf(
+        "FFFFFFFFFFFF",
+        "000000000000",
+        "A0A1A2A3A4A5",
+        "D3F7D3F7D3F7",
+        "B0B1B2B3B4B5",
+        "4D3A99C351DD",
+        "1A982C7E459A",
+        "AABBCCDDEEFF",
+        "714C5C886E97",
+        "587EE5F9350F",
+        "A0478CC39091",
+        "533CB6C723F6",
+        "8FD0A4F256E9"
+    )
 
     // 替换为你的内网穿透地址（注意把 tcp:// 改成 ws://）或云服务器公网IP / 局域网IP
     private val serverUrl = "ws://100.119.185.42:8765"
@@ -43,10 +74,18 @@ class MainActivity : AppCompatActivity() {
             }
 
             tvStatus = TextView(this).apply {
-                textSize = 17f
+                textSize = 16f
                 setTextColor(Color.WHITE)
-                setPadding(16, 16, 16, 20)
+                setPadding(16, 16, 16, 16)
                 text = "Initializing..."
+            }
+
+            val btnReconnect = Button(this).apply {
+                text = "Reconnect WebSocket"
+                setOnClickListener {
+                    appendLog("手动触发重连")
+                    connectWebSocket()
+                }
             }
 
             tvLogs = TextView(this).apply {
@@ -64,6 +103,12 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+            val lpBtn = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 16
+            }
             val lpLogs = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -71,6 +116,7 @@ class MainActivity : AppCompatActivity() {
             )
 
             root.addView(tvStatus, lpStatus)
+            root.addView(btnReconnect, lpBtn)
             root.addView(logScroll, lpLogs)
             setContentView(root)
 
@@ -111,13 +157,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun connectWebSocket() {
+        try {
+            webSocket?.cancel()
+        } catch (_: Exception) {
+        }
+        webSocket = null
+
         setStatus("Connecting:\n$serverUrl")
         appendLog("正在连接 $serverUrl ...")
 
-        val client = OkHttpClient()
         val request = Request.Builder().url(serverUrl).build()
 
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 appendLog("WebSocket 已连接，发送 REGISTER_CLIENT")
                 ws.send(JSONObject().put("type", "REGISTER_CLIENT").toString())
@@ -136,24 +187,24 @@ class MainActivity : AppCompatActivity() {
                             appendLog("控制台已加入会话")
                         }
                         "CMD_DUMP_ALL" -> {
-                            val keys = parseKeysArray(json.optJSONArray("keys"))
-                            handleDumpAll(ws, keys)
+                            val keys = mergeKeysWithBuiltIn(json.optJSONArray("keys"))
+                            nfcExecutor.execute { handleDumpAll(ws, keys) }
                         }
                         "CMD_DUMP_SECTOR" -> {
                             val sector = json.optInt("sector", 0)
-                            val keys = parseKeysArray(json.optJSONArray("keys"))
-                            handleDumpSectorWithKeys(ws, sector, keys)
+                            val keys = mergeKeysWithBuiltIn(json.optJSONArray("keys"))
+                            nfcExecutor.execute { handleDumpSectorWithKeys(ws, sector, keys) }
                         }
                         "CMD_READ_SECTOR" -> {
-                            handleReadSector(ws, json.optInt("sector", 0), json.optString("key", "FFFFFFFFFFFF"))
+                            val sector = json.optInt("sector", 0)
+                            val key = json.optString("key", "FFFFFFFFFFFF")
+                            nfcExecutor.execute { handleDumpSectorWithKeys(ws, sector, mergeKeysWithBuiltIn(JSONArray().put(key))) }
                         }
                         "CMD_WRITE_BLOCK" -> {
-                            handleWriteBlock(
-                                ws,
-                                json.optInt("block", 0),
-                                json.optString("key", "FFFFFFFFFFFF"),
-                                json.optString("data", "")
-                            )
+                            val block = json.optInt("block", 0)
+                            val key = json.optString("key", "FFFFFFFFFFFF")
+                            val data = json.optString("data", "")
+                            nfcExecutor.execute { handleWriteBlock(ws, block, key, data) }
                         }
                     }
                 } catch (e: Exception) {
@@ -174,7 +225,7 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun parseKeysArray(arr: JSONArray?): List<String> {
+    private fun mergeKeysWithBuiltIn(arr: JSONArray?): List<String> {
         val list = mutableListOf<String>()
         if (arr != null) {
             for (i in 0 until arr.length()) {
@@ -184,9 +235,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (list.isEmpty()) list.add("FFFFFFFFFFFF")
+        for (k in builtInKeys) {
+            if (!list.contains(k)) {
+                list.add(k)
+            }
+        }
         return list
     }
+
+    private fun isZeroHex(hex: String): Boolean =
+        hex.isNotEmpty() && hex.all { it == '0' }
 
     override fun onResume() {
         super.onResume()
@@ -207,13 +265,14 @@ class MainActivity : AppCompatActivity() {
             NfcAdapter.ACTION_TECH_DISCOVERED == intent.action ||
             NfcAdapter.ACTION_NDEF_DISCOVERED == intent.action
         ) {
-            currentTag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val tag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(NfcAdapter.EXTRA_TAG, Tag::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
             }
-            val uidHex = currentTag?.id?.joinToString("") { "%02X".format(it) } ?: "UNKNOWN"
+            currentTag = tag
+            val uidHex = tag?.id?.joinToString("") { "%02X".format(it) } ?: "UNKNOWN"
             appendLog("检测到卡片 UID: $uidHex")
             webSocket?.send(JSONObject().put("type", "TAG_DETECTED").put("uid", uidHex).toString())
         }
@@ -235,41 +294,72 @@ class MainActivity : AppCompatActivity() {
         val uidHex = tag.id?.joinToString("") { "%02X".format(it) } ?: "UNKNOWN"
         try {
             if (!mfc.isConnected) mfc.connect()
-            val sectorsTotal = mfc.sectorCount
+            val sectorsTotal = minOf(mfc.sectorCount, 16)
             val sectorsArr = JSONArray()
-            appendLog("开始全卡读取 UID=$uidHex，共 $sectorsTotal 扇区，密钥数=${keys.size}")
+            var authedSectorCount = 0
+            var hasNonZeroDataBlock = false
+
+            appendLog("开始读取 UID=$uidHex（共 $sectorsTotal 扇区，候选密钥 ${keys.size} 个）")
 
             for (sector in 0 until sectorsTotal) {
-                var authedKey: String? = null
-                var authOk = false
-                for (keyHex in keys) {
-                    val keyBytes = hexToBytes(keyHex)
-                    if (mfc.authenticateSectorWithKeyA(sector, keyBytes) ||
-                        mfc.authenticateSectorWithKeyB(sector, keyBytes)
-                    ) {
-                        authedKey = keyHex
-                        authOk = true
-                        break
-                    }
-                }
-
                 val sectorObj = JSONObject().put("sector", sector)
-                if (authOk) {
-                    val blocksArr = JSONArray()
-                    val start = mfc.sectorToBlock(sector)
-                    val count = mfc.getBlockCountInSector(sector)
-                    for (i in 0 until count) {
-                        val raw = mfc.readBlock(start + i)
-                        blocksArr.put(raw.joinToString("") { "%02X".format(it) })
+                try {
+                    var authedKey: String? = null
+                    var authOk = false
+                    for (keyHex in keys) {
+                        val keyBytes = hexToBytes(keyHex)
+                        if (mfc.authenticateSectorWithKeyA(sector, keyBytes) ||
+                            mfc.authenticateSectorWithKeyB(sector, keyBytes)
+                        ) {
+                            authedKey = keyHex
+                            authOk = true
+                            break
+                        }
                     }
-                    sectorObj.put("status", "OK")
-                        .put("key", authedKey)
-                        .put("blocks", blocksArr)
-                    appendLog("扇区 $sector 认证成功 (key=$authedKey)")
-                } else {
-                    sectorObj.put("status", "AUTH_FAILED")
+
+                    if (authOk) {
+                        authedSectorCount++
+                        val blocksArr = JSONArray()
+                        val start = mfc.sectorToBlock(sector)
+                        val count = mfc.getBlockCountInSector(sector)
+                        for (i in 0 until count) {
+                            val blockIndex = start + i
+                            val hexBlock = mfc.readBlock(blockIndex).joinToString("") { "%02X".format(it) }
+                            blocksArr.put(hexBlock)
+
+                            // 扇区 0 的块 0 是 UID/厂商块，各扇区最后一个块是扇区尾块（控制位+密钥）
+                            val isDataBlock = !(sector == 0 && i == 0) && (i < count - 1)
+                            if (isDataBlock && !isZeroHex(hexBlock)) {
+                                hasNonZeroDataBlock = true
+                            }
+                        }
+                        sectorObj.put("status", "OK")
+                            .put("key", authedKey)
+                            .put("blocks", blocksArr)
+                        appendLog("扇区 $sector 认证成功 (key=$authedKey)")
+                    } else {
+                        sectorObj.put("status", "AUTH_FAILED")
+                    }
+                } catch (secEx: IOException) {
+                    appendLog("扇区 $sector 通信异常: ${secEx.message}")
+                    sectorObj.put("status", "IO_ERROR").put("msg", secEx.message ?: "IO error")
                 }
                 sectorsArr.put(sectorObj)
+            }
+
+            val isEmptyCard = authedSectorCount > 0 && !hasNonZeroDataBlock
+            val summaryMessage = if (isEmptyCard) {
+                "这是一张空卡"
+            } else {
+                "已读取 $authedSectorCount/$sectorsTotal 个扇区"
+            }
+
+            if (isEmptyCard) {
+                appendLog("这是一张空卡")
+                setStatus("UID: $uidHex\n这是一张空卡")
+            } else {
+                appendLog("完成全卡读取，已认证扇区: $authedSectorCount/$sectorsTotal")
+                setStatus("UID: $uidHex\n$summaryMessage")
             }
 
             val resp = JSONObject()
@@ -277,12 +367,19 @@ class MainActivity : AppCompatActivity() {
                 .put("status", "OK")
                 .put("uid", uidHex)
                 .put("sectorsTotal", sectorsTotal)
+                .put("isEmptyCard", isEmptyCard)
+                .put("message", summaryMessage)
                 .put("sectors", sectorsArr)
             ws.send(resp.toString())
-            appendLog("已回传 DUMP_ALL_RESULT")
+            appendLog("已回传 DUMP_ALL_RESULT: $summaryMessage")
         } catch (e: Exception) {
             appendLog("全卡读取异常: ${e.message}")
             ws.send(JSONObject().put("type", "ERROR").put("msg", e.message ?: "Dump failed").toString())
+        } finally {
+            try {
+                if (mfc.isConnected) mfc.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -312,21 +409,32 @@ class MainActivity : AppCompatActivity() {
             if (authOk) {
                 val arr = JSONArray()
                 val start = mfc.sectorToBlock(sector)
-                for (i in 0 until mfc.getBlockCountInSector(sector)) {
-                    arr.put(mfc.readBlock(start + i).joinToString("") { "%02X".format(it) })
+                val count = mfc.getBlockCountInSector(sector)
+                var hasNonZero = false
+                for (i in 0 until count) {
+                    val hexBlock = mfc.readBlock(start + i).joinToString("") { "%02X".format(it) }
+                    arr.put(hexBlock)
+                    val isDataBlock = !(sector == 0 && i == 0) && (i < count - 1)
+                    if (isDataBlock && !isZeroHex(hexBlock)) {
+                        hasNonZero = true
+                    }
                 }
-                resp.put("status", "OK").put("key", authedKey).put("blocks", arr)
+                resp.put("status", "OK")
+                    .put("key", authedKey)
+                    .put("isEmptySector", !hasNonZero)
+                    .put("blocks", arr)
             } else {
                 resp.put("status", "AUTH_FAILED")
             }
             ws.send(resp.toString())
         } catch (e: Exception) {
             ws.send(JSONObject().put("type", "ERROR").put("msg", e.message ?: "Read failed").toString())
+        } finally {
+            try {
+                if (mfc.isConnected) mfc.close()
+            } catch (_: Exception) {
+            }
         }
-    }
-
-    private fun handleReadSector(ws: WebSocket, sector: Int, keyHex: String) {
-        handleDumpSectorWithKeys(ws, sector, listOf(keyHex))
     }
 
     private fun handleWriteBlock(ws: WebSocket, block: Int, keyHex: String, dataHex: String) {
@@ -355,6 +463,11 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (e: Exception) {
             ws.send(JSONObject().put("type", "ERROR").put("msg", e.message).toString())
+        } finally {
+            try {
+                if (mfc.isConnected) mfc.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -363,6 +476,15 @@ class MainActivity : AppCompatActivity() {
         require(clean.length % 2 == 0) { "Invalid hex length: $clean" }
         return ByteArray(clean.length / 2) {
             clean.substring(it * 2, it * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        nfcExecutor.shutdownNow()
+        try {
+            webSocket?.close(1000, "Activity destroyed")
+        } catch (_: Exception) {
         }
     }
 }
