@@ -1,360 +1,481 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NFC 远程读写 · 最简控制台</title>
-  <style>
-    body { font-family: Arial, sans-serif; max-width: 820px; margin: 28px auto; padding: 0 16px; background: #12161f; color: #e6edf3; }
-    .card { background: #1b2230; border: 1px solid #2d3748; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-    label { display: block; margin-bottom: 6px; font-size: 14px; color: #9fb0c7; }
-    input, select, textarea { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 6px; border: 1px solid #3b475e; background: #0f131b; color: #fff; margin-bottom: 12px; }
-    .row { display: flex; gap: 12px; flex-wrap: wrap; }
-    .col { flex: 1; min-width: 170px; }
-    button { padding: 10px 16px; border: none; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; margin-right: 8px; margin-bottom: 6px; }
-    button.secondary { background: #374151; }
-    button.success { background: #047857; }
-    button.danger { background: #b91c1c; }
-    button.warn { background: #b45309; }
-    #log { background: #0b0e14; border: 1px solid #263042; border-radius: 8px; padding: 12px; height: 240px; overflow-y: auto; font-family: Consolas, monospace; font-size: 13px; white-space: pre-wrap; }
-    #cardResultBox { background: #0b0e14; border: 1px solid #263042; border-radius: 8px; padding: 12px; min-height: 70px; max-height: 260px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
-    .empty-answer { color: #34d399; font-weight: bold; font-size: 15px; margin-bottom: 8px; }
-    .data-answer { color: #60a5fa; font-weight: bold; margin-bottom: 8px; }
-    .ok { color: #34d399; font-weight: bold; }
-    .err { color: #f87171; font-weight: bold; }
-  </style>
-</head>
-<body>
-  <h2>NFC 远程读写 · 最简控制台</h2>
+package com.example.nfcremoteclient
 
-  <div class="card">
-    <label for="wsUrl">中继地址</label>
-    <input id="wsUrl" type="text" value="ws://127.0.0.1:8765" />
+import android.app.PendingIntent
+import android.content.Intent
+import android.graphics.Color
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.MifareClassic
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 
-    <label for="code">6 位会话码</label>
-    <input id="code" type="text" placeholder="输入手机端当前显示的 6 位数字" />
+class MainActivity : AppCompatActivity() {
+    private var nfcAdapter: NfcAdapter? = null
+    private var currentTag: Tag? = null
+    private var webSocket: WebSocket? = null
+    private lateinit var tvStatus: TextView
+    private lateinit var tvLogs: TextView
+    private lateinit var logScroll: ScrollView
+    private val nfcExecutor = Executors.newSingleThreadExecutor()
 
-    <button id="btnConnect" type="button">连接并加入会话</button>
-    <button id="btnClose" type="button" class="secondary">断开</button>
-    <p>状态：<span id="status" class="err">未连接</span></p>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <div class="col">
-        <label for="cmd">指令类型</label>
-        <select id="cmd">
-          <option value="CMD_DUMP_ALL">全卡读取 (CMD_DUMP_ALL)</option>
-          <option value="CMD_DUMP_SECTOR">单扇区读取 (CMD_DUMP_SECTOR)</option>
-        </select>
-      </div>
-      <div class="col">
-        <label for="sector">扇区（0 - 15）</label>
-        <select id="sector"></select>
-      </div>
-      <div class="col">
-        <label for="batchSize">每批密钥数</label>
-        <input id="batchSize" type="number" min="1" max="200" value="15" />
-      </div>
-      <div class="col">
-        <label for="interval">间隔（毫秒）</label>
-        <input id="interval" type="number" min="300" max="60000" step="100" value="2500" />
-      </div>
-    </div>
-
-    <label for="keysText">密钥列表（12 位十六进制，逗号/空格/换行分隔）</label>
-    <textarea id="keysText" rows="3">FFFFFFFFFFFF, 000000000000, A0A1A2A3A4A5, D3F7D3F7D3F7, 4D3A99C351DD, 1A982C7E459A</textarea>
-
-    <label for="jsonBox">发送 JSON</label>
-    <textarea id="jsonBox" rows="2"></textarea>
-
-    <button id="btnSend" type="button">发送当前 JSON</button>
-    <button id="btnCrack16" type="button" class="warn">内置密钥扫16扇区并回传</button>
-    <button id="btnBatchStart" type="button" class="success">开始分批发送</button>
-    <button id="btnBatchStop" type="button" class="danger">停止分批</button>
-    <button id="btnClear" type="button" class="secondary">清空日志</button>
-  </div>
-
-  <div class="card">
-    <label>空卡识别与 16 扇区回传结果</label>
-    <div id="cardAnswer" class="data-answer">等待读取结果...</div>
-    <div id="cardResultBox">暂无数据</div>
-  </div>
-
-  <div class="card">
-    <label>日志</label>
-    <div id="log"></div>
-  </div>
-
-  <script>
-    (function () {
-      const BUILT_IN_KEYS = [
-        "FFFFFFFFFFFF", "000000000000", "A0A1A2A3A4A5", "D3F7D3F7D3F7",
-        "B0B1B2B3B4B5", "4D3A99C351DD", "1A982C7E459A", "AABBCCDDEEFF",
-        "714C5C886E97", "587EE5F9350F", "A0478CC39091", "533CB6C723F6",
+    private val builtInKeys = listOf(
+        "FFFFFFFFFFFF",
+        "000000000000",
+        "A0A1A2A3A4A5",
+        "D3F7D3F7D3F7",
+        "B0B1B2B3B4B5",
+        "4D3A99C351DD",
+        "1A982C7E459A",
+        "AABBCCDDEEFF",
+        "714C5C886E97",
+        "587EE5F9350F",
+        "A0478CC39091",
+        "533CB6C723F6",
         "8FD0A4F256E9"
-      ];
+    )
 
-      const wsUrlEl = document.getElementById("wsUrl");
-      const codeEl = document.getElementById("code");
-      const statusEl = document.getElementById("status");
-      const cmdEl = document.getElementById("cmd");
-      const sectorEl = document.getElementById("sector");
-      const batchSizeEl = document.getElementById("batchSize");
-      const intervalEl = document.getElementById("interval");
-      const keysTextEl = document.getElementById("keysText");
-      const jsonBoxEl = document.getElementById("jsonBox");
-      const cardAnswerEl = document.getElementById("cardAnswer");
-      const cardResultBoxEl = document.getElementById("cardResultBox");
-      const logEl = document.getElementById("log");
+    private val serverUrl = "ws://100.119.185.42:8765"
 
-      let ws = null;
-      let timer = null;
-      let batches = [];
-      let idx = 0;
-
-      for (let i = 0; i < 16; i++) {
-        const o = document.createElement("option");
-        o.value = String(i);
-        o.textContent = "扇区 " + i;
-        sectorEl.appendChild(o);
-      }
-
-      function addLog(msg) {
-        logEl.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
-        logEl.scrollTop = logEl.scrollHeight;
-      }
-
-      function setStat(ok, text) {
-        statusEl.textContent = text;
-        statusEl.className = ok ? "ok" : "err";
-      }
-
-      function parseKeys(includeBuiltIn) {
-        const list = [];
-        keysTextEl.value.split(/[\s,;，；\r\n]+/).forEach((part) => {
-          const k = part.trim().toUpperCase();
-          if (/^[0-9A-F]{12}$/.test(k) && !list.includes(k)) list.push(k);
-        });
-        if (includeBuiltIn) {
-          BUILT_IN_KEYS.forEach((k) => {
-            if (!list.includes(k)) list.push(k);
-          });
-        }
-        return list;
-      }
-
-      function isZeroHex(hex) {
-        return typeof hex === "string" && hex.length > 0 && /^0+$/.test(hex.trim());
-      }
-
-      function checkEmptyCard(sectors) {
-        if (!Array.isArray(sectors) || sectors.length === 0) return false;
-        let authed = 0;
-        let hasNonZero = false;
-        sectors.forEach((sec) => {
-          if (sec && sec.status === "OK" && Array.isArray(sec.blocks)) {
-            authed++;
-            const sNo = Number(sec.sector ?? 0);
-            sec.blocks.forEach((blk, i) => {
-              const isData = !(sNo === 0 && i === 0) && i < sec.blocks.length - 1;
-              if (isData && !isZeroHex(blk)) hasNonZero = true;
-            });
-          }
-        });
-        return authed > 0 && !hasNonZero;
-      }
-
-      function format16Sectors(sectors) {
-        if (!Array.isArray(sectors) || sectors.length === 0) return "未返回扇区数据";
-        const lines = [];
-        for (let s = 0; s < 16; s++) {
-          const sec = sectors.find((x) => Number(x.sector) === s);
-          if (!sec) {
-            lines.push(`扇区 ${s}: 未返回`);
-          } else if (sec.status === "OK") {
-            const blks = Array.isArray(sec.blocks) ? sec.blocks.join(" | ") : "";
-            lines.push(`扇区 ${s}: [OK] Key=${sec.key || "-"} | ${blks}`);
-          } else {
-            lines.push(`扇区 ${s}: [${sec.status}]`);
-          }
-        }
-        return lines.join("\n");
-      }
-
-      function handleDumpResult(d) {
-        if (d.type === "DUMP_ALL_RESULT") {
-          const sectors = Array.isArray(d.sectors) ? d.sectors : [];
-          const uid = d.uid || "UNKNOWN";
-          const isEmpty = d.isEmptyCard === true || checkEmptyCard(sectors);
-          cardResultBoxEl.textContent = `UID: ${uid}\n` + format16Sectors(sectors);
-
-          if (isEmpty) {
-            cardAnswerEl.className = "empty-answer";
-            cardAnswerEl.textContent = "这是一张空卡";
-            addLog("这是一张空卡");
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              const ack = JSON.stringify({
-                type: "EMPTY_CARD_ANSWER",
-                uid,
-                answer: "这是一张空卡"
-              });
-              ws.send(ack);
-              addLog("已回传：" + ack);
-            }
-          } else {
-            const okCount = sectors.filter((x) => x.status === "OK").length;
-            cardAnswerEl.className = "data-answer";
-            cardAnswerEl.textContent = `已破解/读取 ${okCount}/16 个扇区（UID: ${uid}）`;
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              const payload = JSON.stringify({
-                type: "CRACKED_16_SECTORS_RESULT",
-                uid,
-                okCount,
-                sectors
-              });
-              ws.send(payload);
-              addLog("已回传 16 扇区数据，成功扇区数: " + okCount);
-            }
-          }
-        } else if (d.type === "READ_RESULT") {
-          cardResultBoxEl.textContent = JSON.stringify(d, null, 2);
-          if (d.isEmptySector === true) {
-            cardAnswerEl.className = "empty-answer";
-            cardAnswerEl.textContent = "这是一张空卡";
-            addLog("这是一张空卡");
-          } else {
-            cardAnswerEl.className = "data-answer";
-            cardAnswerEl.textContent = `扇区 ${d.sector ?? "?"} 状态: ${d.status || "-"} | Key: ${d.key || "-"}`;
-          }
-        }
-      }
-
-      function makePayload(customKeys) {
-        const ks = Array.isArray(customKeys) ? customKeys : parseKeys(false);
-        if (cmdEl.value === "CMD_DUMP_SECTOR") {
-          return { type: "CMD_DUMP_SECTOR", sector: Number(sectorEl.value), keys: ks.length ? ks : ["FFFFFFFFFFFF"] };
-        }
-        const obj = { type: "CMD_DUMP_ALL" };
-        if (ks.length) obj.keys = ks;
-        return obj;
-      }
-
-      function syncJson() {
-        jsonBoxEl.value = JSON.stringify(makePayload());
-      }
-
-      [cmdEl, sectorEl, keysTextEl].forEach((el) => {
-        el.addEventListener("input", syncJson);
-        el.addEventListener("change", syncJson);
-      });
-      syncJson();
-
-      document.getElementById("btnConnect").addEventListener("click", () => {
-        const url = wsUrlEl.value.trim();
-        const code = codeEl.value.trim();
-        if (!url || !code) return alert("请填写中继地址和 6 位会话码");
-        if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-
-        addLog("正在连接 " + url);
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         try {
-          ws = new WebSocket(url);
-        } catch (e) {
-          addLog("WebSocket 创建失败：" + e.message);
-          return;
-        }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        ws.onopen = () => {
-          setStat(true, "已连中继，正在加入会话...");
-          const joinMsg = JSON.stringify({ type: "JOIN_MASTER", code });
-          ws.send(joinMsg);
-          addLog("已发送：" + joinMsg);
-        };
-
-        ws.onmessage = (e) => {
-          addLog("收到：" + e.data);
-          try {
-            const d = JSON.parse(e.data);
-            if (d.type === "JOIN_SUCCESS") setStat(true, "已加入会话 " + (d.code || code));
-            if (d.type === "DUMP_ALL_RESULT" || d.type === "READ_RESULT") {
-              handleDumpResult(d);
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(36, 48, 36, 36)
+                setBackgroundColor(Color.parseColor("#10141C"))
             }
-          } catch (_) {}
-        };
 
-        ws.onerror = () => addLog("连接出错，请检查中继服务是否启动及地址/端口是否正确");
-        ws.onclose = (e) => {
-          if (timer) { clearTimeout(timer); timer = null; }
-          setStat(false, "未连接");
-          addLog("连接关闭 (code=" + e.code + ")");
-        };
-      });
+            tvStatus = TextView(this).apply {
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                setPadding(16, 16, 16, 16)
+                text = "Initializing..."
+            }
 
-      document.getElementById("btnClose").addEventListener("click", () => {
-        if (timer) { clearTimeout(timer); timer = null; }
-        if (ws) { ws.close(); ws = null; }
-      });
+            val btnReconnect = Button(this).apply {
+                text = "Reconnect WebSocket"
+                setOnClickListener {
+                    appendLog("手动触发重连")
+                    connectWebSocket()
+                }
+            }
 
-      function sendStr(str) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return alert("请先连接并加入会话");
-        ws.send(str);
-        addLog("已发送：" + str);
-      }
+            tvLogs = TextView(this).apply {
+                textSize = 13f
+                setTextColor(Color.parseColor("#A5F3FC"))
+                setPadding(12, 12, 12, 12)
+            }
 
-      document.getElementById("btnSend").addEventListener("click", () => {
-        const txt = jsonBoxEl.value.trim();
-        if (txt) sendStr(txt);
-      });
+            logScroll = ScrollView(this).apply {
+                setBackgroundColor(Color.parseColor("#090C10"))
+                addView(tvLogs)
+            }
 
-      document.getElementById("btnCrack16").addEventListener("click", () => {
-        const ks = parseKeys(true);
-        cmdEl.value = "CMD_DUMP_ALL";
-        const payload = JSON.stringify({ type: "CMD_DUMP_ALL", keys: ks });
-        jsonBoxEl.value = payload;
-        cardAnswerEl.className = "data-answer";
-        cardAnswerEl.textContent = `正在用 ${ks.length} 个内置/列表密钥扫描 16 个扇区...`;
-        sendStr(payload);
-      });
+            val lpStatus = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            val lpBtn = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 16
+            }
+            val lpLogs = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
 
-      function stepBatch() {
-        if (idx >= batches.length) {
-          timer = null;
-          addLog("分批发送完成");
-          return;
+            root.addView(tvStatus, lpStatus)
+            root.addView(btnReconnect, lpBtn)
+            root.addView(logScroll, lpLogs)
+            setContentView(root)
+
+            nfcAdapter = NfcAdapter.getDefaultAdapter(this)
+            if (nfcAdapter == null) {
+                setStatus("No NFC Adapter")
+                appendLog("设备不支持 NFC")
+                return
+            }
+            if (nfcAdapter?.isEnabled == false) {
+                setStatus("NFC Disabled - Please turn on NFC")
+                appendLog("系统 NFC 未开启")
+            }
+
+            connectWebSocket()
+        } catch (e: Exception) {
+            val errView = TextView(this).apply {
+                textSize = 16f
+                setPadding(32, 48, 32, 32)
+                text = "Init Error: ${e.message}"
+            }
+            setContentView(errView)
         }
-        const payload = JSON.stringify(makePayload(batches[idx]));
-        jsonBoxEl.value = payload;
-        sendStr(payload);
-        idx++;
-        if (idx < batches.length) {
-          timer = setTimeout(stepBatch, Math.max(300, Number(intervalEl.value || 2500)));
-        } else {
-          timer = null;
+    }
+
+    private fun nowStr(): String =
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
+    private fun setStatus(msg: String) {
+        runOnUiThread { tvStatus.text = msg }
+    }
+
+    private fun appendLog(msg: String) {
+        runOnUiThread {
+            tvLogs.append("[${nowStr()}] $msg\n")
+            logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
         }
-      }
+    }
 
-      document.getElementById("btnBatchStart").addEventListener("click", () => {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return alert("请先连接并加入会话");
-        const ks = parseKeys(true);
-        if (!ks.length) return alert("没有有效密钥");
-        const size = Math.max(1, Number(batchSizeEl.value || 15));
-        batches = [];
-        for (let i = 0; i < ks.length; i += size) batches.push(ks.slice(i, i + size));
-        idx = 0;
-        if (timer) clearTimeout(timer);
-        addLog(`开始分批发送：共 ${ks.length} 个密钥，每批 ${size} 个，共 ${batches.length} 批`);
-        stepBatch();
-      });
+    private fun connectWebSocket() {
+        setStatus("Connecting:\n$serverUrl")
+        appendLog("正在连接 $serverUrl ...")
 
-      document.getElementById("btnBatchStop").addEventListener("click", () => {
-        if (timer) { clearTimeout(timer); timer = null; }
-        addLog("已停止分批发送");
-      });
+        val client = OkHttpClient()
+        val request = Request.Builder().url(serverUrl).build()
 
-      document.getElementById("btnClear").addEventListener("click", () => {
-        logEl.textContent = "";
-      });
-    })();
-  </script>
-</body>
-</html>
+        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                appendLog("WebSocket 已连接，发送 REGISTER_CLIENT")
+                ws.send(JSONObject().put("type", "REGISTER_CLIENT").toString())
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                appendLog("收到: $text")
+                try {
+                    val json = JSONObject(text)
+                    when (json.optString("type")) {
+                        "SESSION_CREATED" -> {
+                            val code = json.optString("code")
+                            setStatus("Connected!\nServer: $serverUrl\nCode: $code\n\nPut IC Card on back...")
+                        }
+                        "MASTER_CONNECTED" -> {
+                            appendLog("控制台已加入会话")
+                        }
+                        "CMD_DUMP_ALL" -> {
+                            val keys = mergeKeysWithBuiltIn(json.optJSONArray("keys"))
+                            nfcExecutor.execute { handleDumpAll(ws, keys) }
+                        }
+                        "CMD_DUMP_SECTOR" -> {
+                            val sector = json.optInt("sector", 0)
+                            val keys = mergeKeysWithBuiltIn(json.optJSONArray("keys"))
+                            nfcExecutor.execute { handleDumpSectorWithKeys(ws, sector, keys) }
+                        }
+                        "CMD_READ_SECTOR" -> {
+                            val sector = json.optInt("sector", 0)
+                            val key = json.optString("key", "FFFFFFFFFFFF")
+                            nfcExecutor.execute {
+                                handleDumpSectorWithKeys(ws, sector, mergeKeysWithBuiltIn(JSONArray().put(key)))
+                            }
+                        }
+                        "CMD_WRITE_BLOCK" -> {
+                            val block = json.optInt("block", 0)
+                            val key = json.optString("key", "FFFFFFFFFFFF")
+                            val data = json.optString("data", "")
+                            nfcExecutor.execute { handleWriteBlock(ws, block, key, data) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    appendLog("解析消息异常: ${e.message}")
+                    ws.send(JSONObject().put("type", "ERROR").put("msg", e.message ?: "Parse error").toString())
+                }
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                val codeInfo = response?.code?.let { " (HTTP $it)" } ?: ""
+                setStatus("Connect Failed$codeInfo:\n${t.message}\nURL: $serverUrl")
+                appendLog("连接失败$codeInfo: ${t.message}")
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                appendLog("连接已关闭 ($code): $reason")
+            }
+        })
+    }
+
+    private fun mergeKeysWithBuiltIn(arr: JSONArray?): List<String> {
+        val list = mutableListOf<String>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val k = arr.optString(i).trim().uppercase()
+                if (k.matches(Regex("^[0-9A-F]{12}$")) && !list.contains(k)) {
+                    list.add(k)
+                }
+            }
+        }
+        for (k in builtInKeys) {
+            if (!list.contains(k)) {
+                list.add(k)
+            }
+        }
+        return list
+    }
+
+    private fun isZeroHex(hex: String): Boolean =
+        hex.isNotEmpty() && hex.all { it == '0' }
+
+    override fun onResume() {
+        super.onResume()
+        val intent = Intent(this, javaClass).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        val pendingIntent = PendingIntent.getActivity(this, 0, intent, flags)
+        nfcAdapter?.enableForegroundDispatch(this, pendingIntent, null, null)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        nfcAdapter?.disableForegroundDispatch(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (NfcAdapter.ACTION_TAG_DISCOVERED == intent.action ||
+            NfcAdapter.ACTION_TECH_DISCOVERED == intent.action ||
+            NfcAdapter.ACTION_NDEF_DISCOVERED == intent.action
+        ) {
+            val tag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(NfcAdapter.EXTRA_TAG, Tag::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
+            }
+            currentTag = tag
+            val uidHex = tag?.id?.joinToString("") { "%02X".format(it) } ?: "UNKNOWN"
+            appendLog("检测到卡片 UID: $uidHex")
+            webSocket?.send(JSONObject().put("type", "TAG_DETECTED").put("uid", uidHex).toString())
+        }
+    }
+
+    private fun handleDumpAll(ws: WebSocket, keys: List<String>) {
+        val tag = currentTag
+        if (tag == null) {
+            appendLog("未检测到卡片，无法执行 CMD_DUMP_ALL")
+            ws.send(JSONObject().put("type", "ERROR").put("msg", "No tag present").toString())
+            return
+        }
+        val mfc = MifareClassic.get(tag)
+        if (mfc == null) {
+            appendLog("当前卡片不是 MifareClassic")
+            ws.send(JSONObject().put("type", "ERROR").put("msg", "Tag is not MifareClassic").toString())
+            return
+        }
+        val uidHex = tag.id?.joinToString("") { "%02X".format(it) } ?: "UNKNOWN"
+        try {
+            if (!mfc.isConnected) mfc.connect()
+            val sectorsTotal = minOf(mfc.sectorCount, 16)
+            val sectorsArr = JSONArray()
+            var authedSectorCount = 0
+            var hasNonZeroDataBlock = false
+
+            appendLog("开始读取 UID=$uidHex（共 $sectorsTotal 扇区，候选密钥 ${keys.size} 个）")
+
+            for (sector in 0 until sectorsTotal) {
+                val sectorObj = JSONObject().put("sector", sector)
+                try {
+                    var authedKey: String? = null
+                    var authOk = false
+                    for (keyHex in keys) {
+                        val keyBytes = hexToBytes(keyHex)
+                        if (mfc.authenticateSectorWithKeyA(sector, keyBytes) ||
+                            mfc.authenticateSectorWithKeyB(sector, keyBytes)
+                        ) {
+                            authedKey = keyHex
+                            authOk = true
+                            break
+                        }
+                    }
+
+                    if (authOk) {
+                        authedSectorCount++
+                        val blocksArr = JSONArray()
+                        val start = mfc.sectorToBlock(sector)
+                        val count = mfc.getBlockCountInSector(sector)
+                        for (i in 0 until count) {
+                            val blockIndex = start + i
+                            val hexBlock = mfc.readBlock(blockIndex).joinToString("") { "%02X".format(it) }
+                            blocksArr.put(hexBlock)
+
+                            val isDataBlock = !(sector == 0 && i == 0) && (i < count - 1)
+                            if (isDataBlock && !isZeroHex(hexBlock)) {
+                                hasNonZeroDataBlock = true
+                            }
+                        }
+                        sectorObj.put("status", "OK")
+                            .put("key", authedKey)
+                            .put("blocks", blocksArr)
+                        appendLog("扇区 $sector 认证成功 (key=$authedKey)")
+                    } else {
+                        sectorObj.put("status", "AUTH_FAILED")
+                    }
+                } catch (secEx: IOException) {
+                    appendLog("扇区 $sector 通信异常: ${secEx.message}")
+                    sectorObj.put("status", "IO_ERROR").put("msg", secEx.message ?: "IO error")
+                }
+                sectorsArr.put(sectorObj)
+            }
+
+            val isEmptyCard = authedSectorCount > 0 && !hasNonZeroDataBlock
+            val summaryMessage = if (isEmptyCard) {
+                "这是一张空卡"
+            } else {
+                "已读取 $authedSectorCount/$sectorsTotal 个扇区"
+            }
+
+            if (isEmptyCard) {
+                appendLog("这是一张空卡")
+                setStatus("UID: $uidHex\n这是一张空卡")
+            } else {
+                appendLog("完成读取，已认证扇区: $authedSectorCount/$sectorsTotal")
+                setStatus("UID: $uidHex\n$summaryMessage")
+            }
+
+            val resp = JSONObject()
+                .put("type", "DUMP_ALL_RESULT")
+                .put("status", "OK")
+                .put("uid", uidHex)
+                .put("sectorsTotal", sectorsTotal)
+                .put("isEmptyCard", isEmptyCard)
+                .put("message", summaryMessage)
+                .put("sectors", sectorsArr)
+            ws.send(resp.toString())
+            appendLog("已回传 DUMP_ALL_RESULT: $summaryMessage")
+        } catch (e: Exception) {
+            appendLog("读取异常: ${e.message}")
+            ws.send(JSONObject().put("type", "ERROR").put("msg", e.message ?: "Dump failed").toString())
+        } finally {
+            try {
+                if (mfc.isConnected) mfc.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleDumpSectorWithKeys(ws: WebSocket, sector: Int, keys: List<String>) {
+        val tag = currentTag
+        if (tag == null) {
+            ws.send(JSONObject().put("type", "ERROR").put("msg", "No tag present").toString())
+            return
+        }
+        val mfc = MifareClassic.get(tag)
+        if (mfc == null) {
+            ws.send(JSONObject().put("type", "ERROR").put("msg", "Tag is not MifareClassic").toString())
+            return
+        }
+        try {
+            if (!mfc.isConnected) mfc.connect()
+            var authedKey: String? = null
+            var authOk = false
+            for (keyHex in keys) {
+                val keyBytes = hexToBytes(keyHex)
+                if (mfc.authenticateSectorWithKeyA(sector, keyBytes) ||
+                    mfc.authenticateSectorWithKeyB(sector, keyBytes)
+                ) {
+                    authedKey = keyHex
+                    authOk = true
+                    break
+                }
+            }
+            val resp = JSONObject().put("type", "READ_RESULT").put("sector", sector)
+            if (authOk) {
+                val arr = JSONArray()
+                val start = mfc.sectorToBlock(sector)
+                val count = mfc.getBlockCountInSector(sector)
+                var hasNonZero = false
+                for (i in 0 until count) {
+                    val hexBlock = mfc.readBlock(start + i).joinToString("") { "%02X".format(it) }
+                    arr.put(hexBlock)
+                    val isDataBlock = !(sector == 0 && i == 0) && (i < count - 1)
+                    if (isDataBlock && !isZeroHex(hexBlock)) {
+                        hasNonZero = true
+                    }
+                }
+                resp.put("status", "OK")
+                    .put("key", authedKey)
+                    .put("isEmptySector", !hasNonZero)
+                    .put("blocks", arr)
+            } else {
+                resp.put("status", "AUTH_FAILED")
+            }
+            ws.send(resp.toString())
+        } catch (e: Exception) {
+            ws.send(JSONObject().put("type", "ERROR").put("msg", e.message ?: "Read failed").toString())
+        } finally {
+            try {
+                if (mfc.isConnected) mfc.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleWriteBlock(ws: WebSocket, block: Int, keyHex: String, dataHex: String) {
+        val mfc = MifareClassic.get(currentTag ?: return) ?: return
+        try {
+            if (!mfc.isConnected) mfc.connect()
+            val sector = mfc.blockToSector(block)
+            val keyBytes = hexToBytes(keyHex)
+            val auth = mfc.authenticateSectorWithKeyA(sector, keyBytes) ||
+                mfc.authenticateSectorWithKeyB(sector, keyBytes)
+            if (auth) {
+                mfc.writeBlock(block, hexToBytes(dataHex))
+                ws.send(
+                    JSONObject().put("type", "WRITE_RESULT")
+                        .put("block", block)
+                        .put("status", "OK")
+                        .toString()
+                )
+            } else {
+                ws.send(
+                    JSONObject().put("type", "WRITE_RESULT")
+                        .put("block", block)
+                        .put("status", "AUTH_FAILED")
+                        .toString()
+                )
+            }
+        } catch (e: Exception) {
+            ws.send(JSONObject().put("type", "ERROR").put("msg", e.message).toString())
+        } finally {
+            try {
+                if (mfc.isConnected) mfc.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        require(clean.length % 2 == 0) { "Invalid hex length: $clean" }
+        return ByteArray(clean.length / 2) {
+            clean.substring(it * 2, it * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        nfcExecutor.shutdownNow()
+        try {
+            webSocket?.close(1000, "Activity destroyed")
+        } catch (_: Exception) {
+        }
+    }
+}
