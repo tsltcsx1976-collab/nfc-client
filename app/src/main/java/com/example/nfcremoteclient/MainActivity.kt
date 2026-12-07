@@ -22,7 +22,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
     private var nfcAdapter: NfcAdapter? = null
@@ -32,15 +31,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLogs: TextView
     private lateinit var logScroll: ScrollView
     private val nfcExecutor = Executors.newSingleThreadExecutor()
-
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
-            .build()
-    }
 
     // 内置常用密钥字典（MIFARE Classic 12位十六进制）
     private val builtInKeys = listOf(
@@ -166,9 +156,10 @@ class MainActivity : AppCompatActivity() {
         setStatus("Connecting:\n$serverUrl")
         appendLog("正在连接 $serverUrl ...")
 
+        val client = OkHttpClient()
         val request = Request.Builder().url(serverUrl).build()
 
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 appendLog("WebSocket 已连接，发送 REGISTER_CLIENT")
                 ws.send(JSONObject().put("type", "REGISTER_CLIENT").toString())
@@ -198,7 +189,9 @@ class MainActivity : AppCompatActivity() {
                         "CMD_READ_SECTOR" -> {
                             val sector = json.optInt("sector", 0)
                             val key = json.optString("key", "FFFFFFFFFFFF")
-                            nfcExecutor.execute { handleDumpSectorWithKeys(ws, sector, mergeKeysWithBuiltIn(JSONArray().put(key))) }
+                            nfcExecutor.execute {
+                                handleDumpSectorWithKeys(ws, sector, mergeKeysWithBuiltIn(JSONArray().put(key)))
+                            }
                         }
                         "CMD_WRITE_BLOCK" -> {
                             val block = json.optInt("block", 0)
@@ -327,7 +320,6 @@ class MainActivity : AppCompatActivity() {
                             val hexBlock = mfc.readBlock(blockIndex).joinToString("") { "%02X".format(it) }
                             blocksArr.put(hexBlock)
 
-                            // 扇区 0 的块 0 是 UID/厂商块，各扇区最后一个块是扇区尾块（控制位+密钥）
                             val isDataBlock = !(sector == 0 && i == 0) && (i < count - 1)
                             if (isDataBlock && !isZeroHex(hexBlock)) {
                                 hasNonZeroDataBlock = true
@@ -358,7 +350,7 @@ class MainActivity : AppCompatActivity() {
                 appendLog("这是一张空卡")
                 setStatus("UID: $uidHex\n这是一张空卡")
             } else {
-                appendLog("完成全卡读取，已认证扇区: $authedSectorCount/$sectorsTotal")
+                appendLog("完成读取，已认证扇区: $authedSectorCount/$sectorsTotal")
                 setStatus("UID: $uidHex\n$summaryMessage")
             }
 
@@ -373,7 +365,7 @@ class MainActivity : AppCompatActivity() {
             ws.send(resp.toString())
             appendLog("已回传 DUMP_ALL_RESULT: $summaryMessage")
         } catch (e: Exception) {
-            appendLog("全卡读取异常: ${e.message}")
+            appendLog("读取异常: ${e.message}")
             ws.send(JSONObject().put("type", "ERROR").put("msg", e.message ?: "Dump failed").toString())
         } finally {
             try {
