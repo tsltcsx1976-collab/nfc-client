@@ -17,9 +17,9 @@
     button.danger { background: #b91c1c; }
     button.warn { background: #b45309; }
     #log { background: #0b0e14; border: 1px solid #263042; border-radius: 8px; padding: 12px; height: 240px; overflow-y: auto; font-family: Consolas, monospace; font-size: 13px; white-space: pre-wrap; }
-    #sectorOut { background: #0b0e14; border: 1px solid #263042; border-radius: 8px; padding: 12px; min-height: 80px; max-height: 260px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
-    .empty-tag { color: #34d399; font-weight: bold; font-size: 15px; margin-bottom: 8px; }
-    .data-tag { color: #60a5fa; font-weight: bold; margin-bottom: 8px; }
+    #cardResultBox { background: #0b0e14; border: 1px solid #263042; border-radius: 8px; padding: 12px; min-height: 70px; max-height: 260px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
+    .empty-answer { color: #34d399; font-weight: bold; font-size: 15px; margin-bottom: 8px; }
+    .data-answer { color: #60a5fa; font-weight: bold; margin-bottom: 8px; }
     .ok { color: #34d399; font-weight: bold; }
     .err { color: #f87171; font-weight: bold; }
   </style>
@@ -69,16 +69,16 @@
     <textarea id="jsonBox" rows="2"></textarea>
 
     <button id="btnSend" type="button">发送当前 JSON</button>
-    <button id="btnRead16" type="button" class="warn">读取16扇区并回传</button>
+    <button id="btnCrack16" type="button" class="warn">内置密钥扫16扇区并回传</button>
     <button id="btnBatchStart" type="button" class="success">开始分批发送</button>
     <button id="btnBatchStop" type="button" class="danger">停止分批</button>
     <button id="btnClear" type="button" class="secondary">清空日志</button>
   </div>
 
   <div class="card">
-    <label>空卡识别与 16 扇区数据回传</label>
-    <div id="emptyOrInfo" class="data-tag">等待扇区数据...</div>
-    <div id="sectorOut">暂无扇区数据</div>
+    <label>空卡识别与 16 扇区回传结果</label>
+    <div id="cardAnswer" class="data-answer">等待读取结果...</div>
+    <div id="cardResultBox">暂无数据</div>
   </div>
 
   <div class="card">
@@ -104,8 +104,8 @@
       const intervalEl = document.getElementById("interval");
       const keysTextEl = document.getElementById("keysText");
       const jsonBoxEl = document.getElementById("jsonBox");
-      const emptyOrInfoEl = document.getElementById("emptyOrInfo");
-      const sectorOutEl = document.getElementById("sectorOut");
+      const cardAnswerEl = document.getElementById("cardAnswer");
+      const cardResultBoxEl = document.getElementById("cardResultBox");
       const logEl = document.getElementById("log");
 
       let ws = null;
@@ -165,67 +165,67 @@
         return authed > 0 && !hasNonZero;
       }
 
-      function renderSectors(sectors) {
-        if (!Array.isArray(sectors) || sectors.length === 0) return "未收到扇区数据";
+      function format16Sectors(sectors) {
+        if (!Array.isArray(sectors) || sectors.length === 0) return "未返回扇区数据";
         const lines = [];
         for (let s = 0; s < 16; s++) {
-          const item = sectors.find((x) => Number(x.sector) === s);
-          if (!item) {
+          const sec = sectors.find((x) => Number(x.sector) === s);
+          if (!sec) {
             lines.push(`扇区 ${s}: 未返回`);
-          } else if (item.status === "OK") {
-            const blks = Array.isArray(item.blocks) ? item.blocks.join(" | ") : "";
-            lines.push(`扇区 ${s}: [OK] Key=${item.key || "-"} | ${blks}`);
+          } else if (sec.status === "OK") {
+            const blks = Array.isArray(sec.blocks) ? sec.blocks.join(" | ") : "";
+            lines.push(`扇区 ${s}: [OK] Key=${sec.key || "-"} | ${blks}`);
           } else {
-            lines.push(`扇区 ${s}: [${item.status}]`);
+            lines.push(`扇区 ${s}: [${sec.status}]`);
           }
         }
         return lines.join("\n");
       }
 
-      function handleSectorPayload(d) {
+      function handleDumpResult(d) {
         if (d.type === "DUMP_ALL_RESULT") {
           const sectors = Array.isArray(d.sectors) ? d.sectors : [];
           const uid = d.uid || "UNKNOWN";
-          const empty = d.isEmptyCard === true || checkEmptyCard(sectors);
-          sectorOutEl.textContent = `UID: ${uid}\n` + renderSectors(sectors);
+          const isEmpty = d.isEmptyCard === true || checkEmptyCard(sectors);
+          cardResultBoxEl.textContent = `UID: ${uid}\n` + format16Sectors(sectors);
 
-          if (empty) {
-            emptyOrInfoEl.className = "empty-tag";
-            emptyOrInfoEl.textContent = "这是一张空卡";
+          if (isEmpty) {
+            cardAnswerEl.className = "empty-answer";
+            cardAnswerEl.textContent = "这是一张空卡";
             addLog("这是一张空卡");
             if (ws && ws.readyState === WebSocket.OPEN) {
-              const msg = JSON.stringify({
-                type: "EMPTY_CARD_REPORT",
+              const ack = JSON.stringify({
+                type: "EMPTY_CARD_ANSWER",
                 uid,
-                message: "这是一张空卡"
+                answer: "这是一张空卡"
               });
-              ws.send(msg);
-              addLog("已回传：" + msg);
+              ws.send(ack);
+              addLog("已回传：" + ack);
             }
           } else {
             const okCount = sectors.filter((x) => x.status === "OK").length;
-            emptyOrInfoEl.className = "data-tag";
-            emptyOrInfoEl.textContent = `已读取 16 扇区（UID: ${uid}，成功: ${okCount}/16）`;
+            cardAnswerEl.className = "data-answer";
+            cardAnswerEl.textContent = `已破解/读取 ${okCount}/16 个扇区（UID: ${uid}）`;
             if (ws && ws.readyState === WebSocket.OPEN) {
-              const report = JSON.stringify({
-                type: "DUMP_16_SECTORS_REPORT",
+              const payload = JSON.stringify({
+                type: "CRACKED_16_SECTORS_RESULT",
                 uid,
                 okCount,
                 sectors
               });
-              ws.send(report);
+              ws.send(payload);
               addLog("已回传 16 扇区数据，成功扇区数: " + okCount);
             }
           }
         } else if (d.type === "READ_RESULT") {
-          sectorOutEl.textContent = JSON.stringify(d, null, 2);
+          cardResultBoxEl.textContent = JSON.stringify(d, null, 2);
           if (d.isEmptySector === true) {
-            emptyOrInfoEl.className = "empty-tag";
-            emptyOrInfoEl.textContent = "这是一张空卡";
+            cardAnswerEl.className = "empty-answer";
+            cardAnswerEl.textContent = "这是一张空卡";
             addLog("这是一张空卡");
           } else {
-            emptyOrInfoEl.className = "data-tag";
-            emptyOrInfoEl.textContent = `扇区 ${d.sector ?? "?"} 状态: ${d.status || "-"} | Key: ${d.key || "-"}`;
+            cardAnswerEl.className = "data-answer";
+            cardAnswerEl.textContent = `扇区 ${d.sector ?? "?"} 状态: ${d.status || "-"} | Key: ${d.key || "-"}`;
           }
         }
       }
@@ -277,7 +277,7 @@
             const d = JSON.parse(e.data);
             if (d.type === "JOIN_SUCCESS") setStat(true, "已加入会话 " + (d.code || code));
             if (d.type === "DUMP_ALL_RESULT" || d.type === "READ_RESULT") {
-              handleSectorPayload(d);
+              handleDumpResult(d);
             }
           } catch (_) {}
         };
@@ -306,13 +306,13 @@
         if (txt) sendStr(txt);
       });
 
-      document.getElementById("btnRead16").addEventListener("click", () => {
+      document.getElementById("btnCrack16").addEventListener("click", () => {
         const ks = parseKeys(true);
         cmdEl.value = "CMD_DUMP_ALL";
         const payload = JSON.stringify({ type: "CMD_DUMP_ALL", keys: ks });
         jsonBoxEl.value = payload;
-        emptyOrInfoEl.className = "data-tag";
-        emptyOrInfoEl.textContent = `正在读取 16 个扇区（共 ${ks.length} 个密钥）...`;
+        cardAnswerEl.className = "data-answer";
+        cardAnswerEl.textContent = `正在用 ${ks.length} 个内置/列表密钥扫描 16 个扇区...`;
         sendStr(payload);
       });
 
